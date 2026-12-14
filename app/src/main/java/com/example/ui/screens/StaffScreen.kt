@@ -91,12 +91,33 @@ fun StaffScreen(
 ) {
     val strings = LocalAppStrings.current
     val context = LocalContext.current
+    val isAr = strings.isArabic
     var activeTab by remember { mutableStateOf(0) } // 0 = Weekly Shifts, 1 = Payroll
 
+    var searchQuery by remember { mutableStateOf("") }
+    var selectedFilter by remember { mutableStateOf("ALL") } // ALL, PRESENT, OFF, MODIFIED
     var showEmployeeDialog by remember { mutableStateOf(false) }
     var editingEmployee by remember { mutableStateOf<EmployeeEntity?>(null) }
     var cellEditTarget by remember { mutableStateOf<Pair<EmployeeEntity, WeekDay>?>(null) }
     var payrollEditTarget by remember { mutableStateOf<EmployeeEntity?>(null) }
+
+    val filteredEmployees = remember(employees, searchQuery, selectedFilter) {
+        employees.filter { emp ->
+            val nameMatches = searchQuery.isBlank() ||
+                emp.nameEn.contains(searchQuery, ignoreCase = true) ||
+                emp.nameAr.contains(searchQuery, ignoreCase = true) ||
+                emp.role.contains(searchQuery, ignoreCase = true)
+
+            if (!nameMatches) return@filter false
+
+            when (selectedFilter) {
+                "PRESENT" -> WeekDay.entries.any { !ShiftFormatter.isOff(ShiftFormatter.getDayShift(emp, it)) }
+                "OFF" -> WeekDay.entries.any { ShiftFormatter.isOff(ShiftFormatter.getDayShift(emp, it)) }
+                "MODIFIED" -> WeekDay.entries.any { ShiftFormatter.isDayModified(emp, it) }
+                else -> true
+            }
+        }
+    }
 
     if (showEmployeeDialog) {
         EmployeeEditorDialog(
@@ -167,7 +188,7 @@ fun StaffScreen(
 
             IconButton(
                 onClick = {
-                    val shareText = FormatUtils.buildScheduleShareText(employees, strings)
+                    val shareText = FormatUtils.buildScheduleShareText(filteredEmployees, strings)
                     FormatUtils.shareText(context, strings.tabShiftSchedule, shareText)
                 },
                 modifier = Modifier.testTag("share_schedule_button")
@@ -190,14 +211,83 @@ fun StaffScreen(
         }
 
         if (activeTab == 0) {
+            // Search & Filter bar
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    label = { Text(if (isAr) "بحث بالاسم أو الدور الوظيفي..." else "Search by name or role...") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(
+                        "ALL" to (if (isAr) "الكل" else "All"),
+                        "PRESENT" to (if (isAr) "حضور" else "Working"),
+                        "OFF" to (if (isAr) "إجازة" else "Off"),
+                        "MODIFIED" to (if (isAr) "مواعيد معدّلة" else "Modified")
+                    ).forEach { (code, label) ->
+                        FilterChip(
+                            selected = selectedFilter == code,
+                            onClick = { selectedFilter = code },
+                            label = { Text(label) }
+                        )
+                    }
+                }
+            }
+
+            // Summary Card
+            val totalEmployees = employees.size
+            val totalWorkDays = employees.sumOf { emp -> ShiftFormatter.countWorkDays(emp) }
+            val totalDaysOff = (employees.size * 7) - totalWorkDays
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    horizontalArrangement = Arrangement.SpaceAround,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(if (isAr) "الموظفون" else "Staff", style = MaterialTheme.typography.labelMedium)
+                        Text("$totalEmployees", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(if (isAr) "إجمالي أيام العمل" else "Total Work Days", style = MaterialTheme.typography.labelMedium)
+                        Text("$totalWorkDays", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = StatusSuccess)
+                    }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(if (isAr) "إجمالي الإجازات" else "Total Days Off", style = MaterialTheme.typography.labelMedium)
+                        Text("$totalDaysOff", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+
             WeeklyShiftScheduleTable(
-                employees = employees,
+                employees = filteredEmployees,
                 isDark = settings.isDarkTheme || isSystemInDarkTheme(),
                 onEditEmployee = {
                     editingEmployee = it
                     showEmployeeDialog = true
                 },
-                onEditCell = { emp, day -> cellEditTarget = emp to day }
+                onEditCell = { emp, day -> cellEditTarget = emp to day },
+                onResetToRegular = { emp ->
+                    val reg = emp.regularShift
+                    val updated = emp.copy(
+                        satShift = reg, sunShift = reg, monShift = reg, tueShift = reg, wedShift = reg, thuShift = reg, friShift = reg,
+                        satModified = false, sunModified = false, monModified = false, tueModified = false, wedModified = false, thuModified = false, friModified = false
+                    )
+                    onSaveEmployee(updated)
+                }
             )
         } else {
             PayrollList(
@@ -215,7 +305,8 @@ private fun WeeklyShiftScheduleTable(
     employees: List<EmployeeEntity>,
     isDark: Boolean,
     onEditEmployee: (EmployeeEntity) -> Unit,
-    onEditCell: (EmployeeEntity, WeekDay) -> Unit
+    onEditCell: (EmployeeEntity, WeekDay) -> Unit,
+    onResetToRegular: (EmployeeEntity) -> Unit
 ) {
     val strings = LocalAppStrings.current
     val isAr = strings.isArabic
@@ -289,34 +380,51 @@ private fun WeeklyShiftScheduleTable(
                 val workDays = ShiftFormatter.countWorkDays(emp)
                 val offDays = 7 - workDays
                 Row(modifier = Modifier.border(0.5.dp, borderColor)) {
-                    // Name cell (tappable to edit employee)
+                    // Name cell (tappable to edit employee with reset option)
                     Box(
                         modifier = Modifier
                             .width(nameColWidth)
                             .height(54.dp)
                             .border(0.5.dp, borderColor)
                             .clickable { onEditEmployee(emp) }
-                            .padding(horizontal = 10.dp),
+                            .padding(horizontal = 8.dp),
                         contentAlignment = Alignment.CenterStart
                     ) {
-                        Column {
-                            Text(
-                                text = if (isAr) emp.nameAr else emp.nameEn,
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = when {
-                                    emp.isCourier -> strings.roleCourier
-                                    emp.role == "CASHIER" -> strings.roleCashier
-                                    emp.role == "MANAGER" -> strings.roleManager
-                                    else -> strings.roleStaff
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (isAr) emp.nameAr else emp.nameEn,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = when {
+                                        emp.isCourier -> strings.roleCourier
+                                        emp.role == "CASHIER" -> strings.roleCashier
+                                        emp.role == "MANAGER" -> strings.roleManager
+                                        else -> strings.roleStaff
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            IconButton(
+                                onClick = { onResetToRegular(emp) },
+                                modifier = Modifier.size(24.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.Edit,
+                                    contentDescription = "Reset",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
                         }
                     }
 
